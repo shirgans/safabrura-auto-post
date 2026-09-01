@@ -23,7 +23,10 @@ import argparse
 import datetime as dt
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Load .env before importing settings-backed modules.
@@ -39,8 +42,75 @@ from src.services.google_drive import GoogleDriveService  # noqa: E402
 from src.services.s3_upload import S3UploadService  # noqa: E402
 
 PODCAST_PREFIX = os.getenv("S3_PODCAST_PREFIX", "Podcasts")
+FFMPEG = os.getenv("FFMPEG_PATH", "ffmpeg")
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+
+# Where to grab the poster frame from, per episode kind. Full episodes usually
+# open on a title card or a beat of silence, so we go further in.
+POSTER_SEEK = {"full": 20, "short": 2}
 
 _ID_RE = re.compile(r"/(?:d|folders)/([A-Za-z0-9_-]{20,})|[?&]id=([A-Za-z0-9_-]{20,})")
+
+
+def poster_key(video_key: str) -> str:
+    """The poster object key that pairs with a video key."""
+    return re.sub(r"\.[^./]+$", "", video_key) + ".jpg"
+
+
+def make_poster(source: str, dest: Path, kind: str) -> bool:
+    """Grab a representative frame from `source` (a local path or an https URL).
+
+    `-ss` before `-i` seeks first, so over HTTP ffmpeg range-requests only the
+    bytes around that timestamp instead of pulling the whole file. The
+    `thumbnail` filter then picks the most representative frame out of a batch,
+    which avoids landing on a black frame or a mid-blink.
+    """
+    if not shutil.which(FFMPEG):
+        print(f"  ! {FFMPEG} not found — skipping poster")
+        return False
+
+    for seek in (POSTER_SEEK.get(kind, 2), 1, 0):
+        cmd = [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", str(seek), "-i", source,
+            # Fit inside a 1280 box without ever upscaling: portrait reels stay
+            # portrait, and a 1080-wide source is not blown up to 1280.
+            "-vf", "thumbnail,scale=w='min(1280,iw)':h='min(1280,ih)'"
+                   ":force_original_aspect_ratio=decrease:flags=lanczos",
+            "-frames:v", "1", "-q:v", "3",
+            str(dest),
+        ]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if dest.exists() and dest.stat().st_size > 1024:
+            return True
+    return False
+
+
+def upload_poster(s3, video_key: str, source: str, kind: str, overwrite: bool) -> str | None:
+    """Create the poster for `video_key` and put it next to the video in S3."""
+    key = poster_key(video_key)
+    if not overwrite:
+        try:
+            s3.client.head_object(Bucket=s3.bucket, Key=key)
+            print("  poster already in S3 — skipping")
+            return s3.get_public_url(key)
+        except Exception:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out = Path(tmpdir) / "poster.jpg"
+        print("  making poster…", end="", flush=True)
+        if not make_poster(source, out, kind):
+            print(" failed")
+            return None
+        print(f" {out.stat().st_size // 1024} KB", end="", flush=True)
+        s3.upload_file(out, s3_key=key, content_type="image/jpeg")
+        print(" uploaded")
+    return s3.get_public_url(key)
 
 
 def drive_id(value: str) -> str:
@@ -101,7 +171,6 @@ def push_one(drive: GoogleDriveService, s3: S3UploadService, file_id: str,
 
     request = drive.service.files().get_media(fileId=file_id, supportsAllDrives=True)
     from googleapiclient.http import MediaIoBaseDownload
-    import tempfile
 
     # Stream to a temp file, then multipart-upload it. Keeps memory flat and
     # lets boto3 handle retries/multipart for large full episodes.
@@ -119,6 +188,8 @@ def push_one(drive: GoogleDriveService, s3: S3UploadService, file_id: str,
         print("  uploading…", end="", flush=True)
         s3.upload_file(tmp_path, s3_key=key, content_type=meta.get("mimeType"))
         print(" done")
+        # The file is already local here, so the poster is essentially free.
+        upload_poster(s3, key, str(tmp_path), kind, overwrite)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -127,9 +198,42 @@ def push_one(drive: GoogleDriveService, s3: S3UploadService, file_id: str,
     return url
 
 
+def backfill_posters(s3, overwrite: bool) -> int:
+    """Generate posters for videos already in S3 that don't have one.
+
+    ffmpeg reads straight from the object's public URL, so this only pulls the
+    few MB around the seek point rather than the whole episode.
+    """
+    paginator = s3.client.get_paginator("list_objects_v2")
+    videos, posters = [], set()
+    for page in paginator.paginate(Bucket=s3.bucket, Prefix=f"{PODCAST_PREFIX}/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            ext = Path(key).suffix.lower()
+            if ext in VIDEO_EXTS:
+                videos.append(key)
+            elif ext == ".jpg":
+                posters.add(key)
+
+    todo = [k for k in videos if overwrite or poster_key(k) not in posters]
+    print(f"\n{len(videos)} video(s) in s3://{s3.bucket}/{PODCAST_PREFIX}/, "
+          f"{len(todo)} needing a poster:\n")
+
+    done = 0
+    for key in todo:
+        kind = "full" if "/Full/" in key else "short"
+        print(f"  {Path(key).name}")
+        if upload_poster(s3, key, s3.get_public_url(key), kind, overwrite):
+            done += 1
+        print()
+    return done
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Upload Drive video(s) into the S3 Podcasts folders.")
     group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--backfill-posters", action="store_true", dest="backfill",
+                       help="make posters for videos already in S3 (no Drive needed)")
     group.add_argument("--full", action="store_const", const="full", dest="kind",
                        help="a full episode -> Podcasts/Full/{date}-full.{ext}")
     group.add_argument("--short", action="store_const", const="short", dest="kind",
@@ -140,6 +244,11 @@ def main() -> int:
     ap.add_argument("--name", help="override the S3 filename (short episodes, single file only)")
     ap.add_argument("--overwrite", action="store_true", help="replace an object that already exists")
     args = ap.parse_args()
+
+    if args.backfill:
+        made = backfill_posters(S3UploadService(), args.overwrite)
+        print(f"Done. {made} poster(s) created.")
+        return 0
 
     if not args.urls and not args.folder:
         ap.error("give at least one Drive URL/ID, or --folder")
