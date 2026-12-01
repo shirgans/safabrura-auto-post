@@ -71,6 +71,8 @@ jobs:
         run: python src/main.py -v
       
       - name: Upload tracking file to S3
+        # Save it even when a lecture fails, or posts already made get made again next hour.
+        if: always()
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

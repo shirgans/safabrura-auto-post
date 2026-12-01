@@ -35,6 +35,9 @@ class Settings:
     CAPTIVATE_API_TOKEN: str = os.getenv("CAPTIVATE_API_TOKEN", "")
     CAPTIVATE_SHOW_ID: str = os.getenv("CAPTIVATE_SHOW_ID", "")
 
+    # Where lecture MP3s go: "s3" (served by the site's own player) or "captivate"
+    AUDIO_DESTINATION: str = os.getenv("AUDIO_DESTINATION", "s3").strip().lower()
+
     # Local paths
     TEMP_DOWNLOAD_PATH: Path = Path(os.getenv("TEMP_DOWNLOAD_PATH", "./temp"))
     FFMPEG_PATH: str = os.getenv("FFMPEG_PATH", "ffmpeg")

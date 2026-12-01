@@ -38,6 +38,7 @@ class WorkflowState(TypedDict):
     captivate_episode_id: str | None
     captivate_mp3_url: str | None
     captivate_embed_code: str | None
+    audio_url: str | None
     wordpress_post_id: int | None
     wordpress_post_url: str | None
     errors: list[str]
@@ -62,7 +63,7 @@ class LectureWorkflow:
     1. Stream video from Google Drive directly to S3
     2. Cut a short background loop for the post's card
     3. FFmpeg reads from S3 URL to create MP3 (only MP3 saved locally)
-    3. Upload MP3 to Captivate.fm
+    3. Upload MP3 to S3 (audio/lectures/), or Captivate.fm if AUDIO_DESTINATION=captivate
     4. Create WordPress draft post
     5. Cleanup (only MP3 to delete)
     """
@@ -86,7 +87,7 @@ class LectureWorkflow:
         workflow.add_node("stream_to_s3", self._stream_to_s3)
         workflow.add_node("generate_loop", self._generate_loop)
         workflow.add_node("convert_to_mp3", self._convert_to_mp3)
-        workflow.add_node("upload_to_captivate", self._upload_to_captivate)
+        workflow.add_node("upload_audio", self._upload_audio)
         workflow.add_node("create_wordpress_post", self._create_wordpress_post)
         workflow.add_node("cleanup", self._cleanup)
 
@@ -94,8 +95,8 @@ class LectureWorkflow:
         workflow.set_entry_point("stream_to_s3")
         workflow.add_edge("stream_to_s3", "generate_loop")
         workflow.add_edge("generate_loop", "convert_to_mp3")
-        workflow.add_edge("convert_to_mp3", "upload_to_captivate")
-        workflow.add_edge("upload_to_captivate", "create_wordpress_post")
+        workflow.add_edge("convert_to_mp3", "upload_audio")
+        workflow.add_edge("upload_audio", "create_wordpress_post")
         workflow.add_edge("create_wordpress_post", "cleanup")
         workflow.add_edge("cleanup", END)
 
@@ -236,6 +237,49 @@ class LectureWorkflow:
 
         return state
 
+    def _upload_audio(self, state: WorkflowState) -> WorkflowState:
+        """Put the MP3 where the site plays it from: our own bucket by default."""
+        if settings.AUDIO_DESTINATION == "captivate":
+            return self._upload_to_captivate(state)
+        state = self._upload_mp3_to_s3(state)
+        if not state.get("audio_url") and state["mp3_path"]:
+            # Never publish a lecture without audio: fall back to Captivate.
+            logger.warning("S3 audio upload failed; falling back to Captivate")
+            state = self._upload_to_captivate(state)
+            if state.get("captivate_mp3_url"):
+                # Recovered: report it as a warning so the run still counts as a success.
+                state["errors"] = [
+                    "Used Captivate because the S3 audio upload failed: " + e
+                    if e.startswith("Failed to upload MP3 to S3") else e
+                    for e in state["errors"]
+                ]
+        return state
+
+    def _upload_mp3_to_s3(self, state: WorkflowState) -> WorkflowState:
+        """Upload MP3 to S3; the site serves it through the CDN with its own player."""
+        logger.info("Uploading MP3 to S3")
+        state["current_step"] = "upload_audio"
+
+        if not state["mp3_path"]:
+            state["errors"].append("No MP3 file to upload")
+            return state
+
+        try:
+            s3_key = f"audio/lectures/{state['mp3_path'].name}"
+            state["audio_url"] = self.s3_service.upload_file(
+                file_path=state["mp3_path"],
+                s3_key=s3_key,
+                content_type="audio/mpeg",
+            )
+            logger.info(f"Uploaded MP3 to S3: {state['audio_url']}")
+        except Exception as e:
+            error = f"Failed to upload MP3 to S3: {e}"
+            logger.error(error)
+            state["errors"].append(error)
+            state["lecture"].add_error(error)
+
+        return state
+
     def _upload_to_captivate(self, state: WorkflowState) -> WorkflowState:
         """Upload MP3 to Captivate.fm."""
         logger.info("Uploading to Captivate.fm")
@@ -318,6 +362,8 @@ class LectureWorkflow:
             if state.get("captivate_mp3_url"):
                 acf_meta["captivate_episode_mp3_url"] = state["captivate_mp3_url"]
                 acf_meta["audio_file"] = state["captivate_mp3_url"]
+            if state.get("audio_url"):
+                acf_meta["audio_file"] = state["audio_url"]
 
             # Card background loop
             if state.get("loop_url"):
@@ -406,6 +452,7 @@ class LectureWorkflow:
                 "captivate_episode_id": None,
                 "captivate_mp3_url": None,
                 "captivate_embed_code": None,
+                "audio_url": None,
                 "wordpress_post_id": None,
                 "wordpress_post_url": None,
                 "errors": [],
@@ -425,6 +472,7 @@ class LectureWorkflow:
             "captivate_episode_id": None,
             "captivate_mp3_url": None,
             "captivate_embed_code": None,
+            "audio_url": None,
             "wordpress_post_id": None,
             "wordpress_post_url": None,
             "errors": [],
